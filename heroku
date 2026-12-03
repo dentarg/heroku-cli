@@ -1,0 +1,1196 @@
+#!/bin/bash
+# heroku: dependency-free Heroku CLI for macOS.
+# Needs only what macOS 15+ ships: bash 3.2, curl, jq, security, openssl, open.
+# shellcheck disable=SC2154,SC2034 # flag_* variables are set and read via eval
+# shellcheck disable=SC2016 # single-quoted jq programs
+
+set -euo pipefail
+
+VERSION=0.1.0
+API_URL=${HEROKU_API_URL:-https://api.heroku.com}
+LOGIN_URL=${HEROKU_LOGIN_HOST:-https://cli-auth.heroku.com}
+API_HOST=${API_URL#*://}
+API_HOST=${API_HOST%%[:/]*}
+GIT_HOST=${HEROKU_GIT_HOST:-git.heroku.com}
+DATA_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/heroku
+NETRC=${NETRC:-$HOME/.netrc}
+KEYCHAIN_SERVICE=heroku-cli
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/heroku.XXXXXX")
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+# --- output ------------------------------------------------------------------
+
+if [[ -t 2 && -z ${NO_COLOR-} ]]; then
+  C_RED=$'\e[31m' C_MAGENTA=$'\e[35m' C_BOLD=$'\e[1m' C_RESET=$'\e[0m'
+else
+  C_RED='' C_MAGENTA='' C_BOLD='' C_RESET=''
+fi
+
+die() { printf ' %s›%s   Error: %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+warn() { printf ' ›   Warning: %s\n' "$*" >&2; }
+action() { printf '%s... ' "$*" >&2; }
+done_() { printf '%s\n' "${1:-done}" >&2; }
+header() { printf '%s=== %s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
+appname() { printf '%s⬢ %s%s' "$C_MAGENTA" "$1" "$C_RESET"; }
+
+# jq helpers shared by every filter
+JQLIB='
+def compact: with_entries(select(.value != null and .value != ""));
+def pad($n): . + (" " * ([$n - length, 0] | max));
+def date: if . == null then "" else sub("\\.[0-9]+"; "") | fromdateiso8601 | strflocaltime("%Y/%m/%d %H:%M:%S %z") end;
+def ago: (now - (sub("\\.[0-9]+"; "") | fromdateiso8601)) as $s
+  | if $s < 60 then "\($s | floor)s" elif $s < 3600 then "\($s / 60 | floor)m"
+    elif $s < 86400 then "\($s / 3600 | floor)h" else "\($s / 86400 | floor)d" end
+  | "~ \(.) ago";
+def table($head):
+  map(map(. // "" | tostring)) as $body
+  | (if $head then [$head] + $body else $body end) as $rows
+  | ($rows | transpose | map(map(. // "" | length) | max)) as $w
+  | (if $head then [$head, ($w | map("─" * .))] + $body else $body end)[]
+  | [range(0; $w | length) as $i | (.[$i] // "") | if $i < ($w | length) - 1 then pad($w[$i]) else . end]
+  | join("  ") | sub(" +$"; "");
+def styled:
+  to_entries | map(select(.value != null and .value != "" and .value != []))
+  | (map(.key | length) | max // 0 | . + 3) as $w
+  | .[] | (.value | if type == "array" then . else [.] end | map(tostring)) as $v
+  | ((.key + ":") | pad($w)) + $v[0], ($v[1:][] | ("" | pad($w)) + .);
+def shellquote: if test("^[A-Za-z0-9_@%+=:,./-]+$") then . else @sh end;
+'
+# jqr [JQ OPTIONS...] FILTER
+jqr() { jq -r "${@:1:$#-1}" "$JQLIB${!#}"; }
+json() { jq -nc "$JQLIB$1" "${@:2}"; }
+uri() { jq -rn --arg s "$1" '$s | @uri'; }
+
+# --- argument parsing --------------------------------------------------------
+
+# parse SPEC ARGS...
+# SPEC is a space-separated list of "long[,short][=]". A trailing "=" means the
+# flag takes a value. A leading "+" stops parsing at the first positional
+# argument. Values land in flag_<long>, positionals in the ARGS array.
+parse() {
+  local spec=$1 stop=false w name takes val
+  shift
+  [[ $spec == +* ]] && { stop=true; spec=${spec#+}; }
+  ARGS=()
+  for w in $spec; do name=${w%%[,=]*}; eval "flag_${name//-/_}="; done
+  while (($#)); do
+    case $1 in
+      --) shift; ARGS+=("$@"); break ;;
+      -h | --help) help "$CMD"; exit 0 ;;
+      --*=*) name=${1%%=*}; name=${name#--}; val=${1#*=}; w=$(spec_word "$spec" "$name" '') ;;
+      --?*) name=${1#--}; val=; w=$(spec_word "$spec" "$name" '') ;;
+      -?) name=; val=; w=$(spec_word "$spec" '' "${1#-}") ;;
+      *)
+        if $stop; then ARGS+=("$@"); break; fi
+        ARGS+=("$1"); shift; continue ;;
+    esac
+    [[ -n $w ]] || die "unexpected flag $1, see: heroku help $CMD"
+    name=${w%%[,=]*}
+    [[ $w == *=* ]] && takes=true || takes=false
+    if $takes && [[ $1 != --*=* ]]; then
+      (($# > 1)) || die "flag --$name expects a value"
+      shift; val=$1
+    elif ! $takes; then
+      [[ $1 == --*=* ]] && die "flag --$name does not take a value"
+      val=true
+    fi
+    eval "flag_${name//-/_}=\$val"
+    shift
+  done
+}
+
+# spec_word SPEC LONG SHORT -> prints the matching spec word
+spec_word() {
+  local w base
+  for w in $1; do
+    base=${w%=}
+    if [[ -n $2 && ${base%%,*} == "$2" ]] || [[ -n $3 && $base == *,"$3" ]]; then
+      printf '%s' "$w"; return
+    fi
+  done
+}
+
+# --- credentials -------------------------------------------------------------
+
+use_keychain() {
+  [[ $(uname) == Darwin ]] && command -v security >/dev/null &&
+    [[ $(printf %s "${HEROKU_NETRC_WRITE-}" | tr '[:upper:]' '[:lower:]') != true ]]
+}
+
+login_account() {
+  [[ -f $DATA_DIR/login.json ]] && jq -r '.account // empty' "$DATA_DIR/login.json"
+}
+
+# netrc_get HOST FIELD
+netrc_get() {
+  [[ -f $NETRC ]] || return 1
+  awk -v host="$1" -v want="$2" '
+    /^[[:space:]]*#/ { next }
+    { for (i = 1; i <= NF; i++) t[++n] = $i }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (t[i] == "machine") m = t[++i]
+        else if (t[i] == "default") m = ""
+        else if (m == host && t[i] == want) { print t[i + 1]; exit 0 }
+      }
+      exit 1
+    }' "$NETRC"
+}
+
+# netrc_remove HOST... (keeps every other entry untouched)
+netrc_remove() {
+  [[ -f $NETRC ]] || return 0
+  awk -v hosts="$*" '
+    BEGIN { split(hosts, h, " "); for (i in h) drop[h[i]] = 1 }
+    $1 == "machine" { skip = ($2 in drop) }
+    $1 == "default" { skip = 0 }
+    !skip' "$NETRC" >"$TMP/netrc"
+  cat "$TMP/netrc" >"$NETRC"
+}
+
+netrc_save() { # ACCOUNT TOKEN
+  netrc_remove "$API_HOST" "$GIT_HOST"
+  (umask 077; printf 'machine %s\n  login %s\n  password %s\n' \
+    "$API_HOST" "$1" "$2" "$GIT_HOST" "$1" "$2" >>"$NETRC")
+  chmod 600 "$NETRC"
+}
+
+token() {
+  local account
+  if [[ -n ${HEROKU_API_KEY-} ]]; then printf '%s' "$HEROKU_API_KEY"; return; fi
+  if use_keychain && account=$(login_account) && [[ -n $account ]] &&
+    security find-generic-password -a "$account" -s "$KEYCHAIN_SERVICE" -w 2>/dev/null; then
+    return
+  fi
+  netrc_get "$API_HOST" password
+}
+
+require_token() {
+  local t
+  t=$(token) || true
+  [[ -n $t ]] || die "not logged in, run: heroku login"
+  printf '%s' "$t"
+}
+
+save_auth() { # ACCOUNT TOKEN
+  if use_keychain; then
+    security add-generic-password -U -a "$1" -s "$KEYCHAIN_SERVICE" -w "$2"
+    mkdir -p "$DATA_DIR" && chmod 700 "$DATA_DIR"
+    (umask 077; json '{account: $a}' --arg a "$1" >"$DATA_DIR/login.json")
+  else
+    netrc_save "$1" "$2"
+  fi
+}
+
+remove_auth() {
+  local account
+  if use_keychain && account=$(login_account) && [[ -n $account ]]; then
+    security delete-generic-password -a "$account" -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1 || true
+  fi
+  rm -f "$DATA_DIR/login.json"
+  netrc_remove "$API_HOST" "$GIT_HOST"
+}
+
+# --- http --------------------------------------------------------------------
+
+# request METHOD URL [BODY] [CURL ARGS...] -> prints body, fails on non-2xx
+request() {
+  local method=$1 url=$2 body=${3-} out status msg
+  shift 3 2>/dev/null || shift $#
+  out=$(mktemp "$TMP/body.XXXXXX")
+  local args=(-sS -X "$method" -o "$out" -D "$TMP/headers" -w '%{http_code}'
+    -H "Accept: ${ACCEPT:-application/vnd.heroku+json; version=3}"
+    -H "User-Agent: heroku-sh/$VERSION")
+  if [[ -n $body ]]; then
+    printf '%s' "$body" >"$out.req"
+    args+=(-H 'Content-Type: application/json' --data-binary "@$out.req")
+  fi
+  [[ -n ${HEROKU_DEBUG-} ]] && printf '%s %s\n' "$method" "$url" >&2
+  status=$(curl "${args[@]}" "$@" "$url") || die "request failed: $method $url"
+  if [[ $status != 2?? ]]; then
+    msg=$(jq -r '.message // empty' "$out" 2>/dev/null) || msg=
+    die "${msg:-HTTP $status: $(cat "$out")}"
+  fi
+  cat "$out"
+}
+
+auth_header() {
+  if [[ ! -s $TMP/auth ]]; then
+    local t
+    t=$(require_token) || exit 1
+    (umask 077; printf 'Authorization: Bearer %s\n' "$t" >"$TMP/auth")
+  fi
+  printf '%s' "@$TMP/auth"
+}
+
+# api METHOD PATH [BODY] [CURL ARGS...]
+api() {
+  local h
+  h=$(auth_header) || exit 1
+  request "$1" "$API_URL$2" "${3-}" -H "$h" "${@:4}"
+}
+
+# api_all PATH [RANGE]: follows Next-Range pagination and merges pages
+api_all() {
+  local path=$1 range=${2-} pages
+  pages=$(mktemp "$TMP/pages.XXXXXX")
+  while :; do
+    if [[ -n $range ]]; then api GET "$path" '' -H "Range: $range"; else api GET "$path"; fi >>"$pages"
+    grep -q '^HTTP/[0-9.]* 206' "$TMP/headers" || break
+    range=$(sed -n 's/^[Nn]ext-[Rr]ange: *//p' "$TMP/headers" | tr -d '\r')
+    [[ -n $range ]] || break
+  done
+  jq -s 'add // []' "$pages"
+}
+
+# --- apps --------------------------------------------------------------------
+
+git_remote_app() { # REMOTE
+  local url
+  command -v git >/dev/null || return 1
+  url=$(git config --get "remote.$1.url" 2>/dev/null) || return 1
+  case $url in
+    https://"$GIT_HOST"/*.git) url=${url#https://"$GIT_HOST"/} ;;
+    git@heroku.com:*.git) url=${url#git@heroku.com:} ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "${url%.git}"
+}
+
+# app [optional]: --app, $HEROKU_APP or the git remote (default "heroku")
+app() {
+  if [[ -n ${flag_app-} ]]; then printf '%s' "$flag_app"; return; fi
+  if [[ -n ${HEROKU_APP-} ]]; then printf '%s' "$HEROKU_APP"; return; fi
+  git_remote_app "${flag_remote:-heroku}" && return
+  [[ ${1-} == optional ]] || die "missing required flag --app, e.g. --app example-app"
+}
+
+confirm() { # APP
+  [[ ${flag_confirm-} == "$1" ]] && return
+  [[ -n ${flag_confirm-} ]] && die "confirmation $flag_confirm did not match $1"
+  [[ -t 0 ]] || die "pass --confirm $1 to run this non-interactively"
+  local answer
+  printf ' ›   Warning: this command is destructive and cannot be undone.\n ›   To proceed, type %s or re-run with --confirm %s\n\n> ' "$1" "$1" >&2
+  read -r answer
+  [[ $answer == "$1" ]] || die "confirmation did not match $1, aborted"
+}
+
+open_url() {
+  if command -v open >/dev/null; then open "$1"
+  elif command -v xdg-open >/dev/null; then xdg-open "$1" >/dev/null 2>&1
+  else printf '%s\n' "$1"; fi
+}
+
+latest_release() { # APP -> version number
+  api GET "/apps/$1/releases" '' -H 'Range: version ..; max=1, order=desc' | jq -r '.[0].version'
+}
+
+cmd_apps() {
+  parse "all,A json team,t= space,s=" "$@"
+  local apps me
+  if [[ -n $flag_team ]]; then apps=$(api_all "/teams/$flag_team/apps")
+  elif [[ -n $flag_space ]]; then apps=$(api_all "/spaces/$flag_space/apps")
+  elif [[ -n $flag_all ]]; then apps=$(api_all /apps)
+  else apps=$(api_all /users/~/apps)
+  fi
+  apps=$(jq 'sort_by(.name)' <<<"$apps")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$apps"; return; fi
+  local fmt='.[] | .name + (if .region.name != "us" then " (\(.region.name))" else "" end)'
+  if [[ -n $flag_team || -n $flag_space ]]; then
+    header "Apps in ${flag_team:-space $flag_space}"
+    jqr "$fmt" <<<"$apps"
+    return
+  fi
+  me=$(api GET /account | jq -r .email)
+  header "$me Apps"
+  jqr --arg me "$me" "map(select(.owner.email == \$me)) | $fmt" <<<"$apps"
+  if jq -e --arg me "$me" 'any(.owner.email != $me)' <<<"$apps" >/dev/null; then
+    printf '\n'; header "Collaborated Apps"
+    jqr --arg me "$me" "map(select(.owner.email != \$me)) | .[] | .name + \"  \" + .owner.email" <<<"$apps"
+  fi
+}
+
+cmd_apps_info() {
+  parse "app,a= remote,r= json,j shell,s" "$@"
+  local a info addons collabs formation
+  a=${ARGS[0]:-$(app)}
+  info=$(api GET "/apps/$a")
+  addons=$(api_all "/apps/$a/addons")
+  collabs=$(api_all "/apps/$a/collaborators")
+  formation=$(api_all "/apps/$a/formation")
+  if [[ -n $flag_json ]]; then
+    jq -n --argjson app "$info" --argjson addons "$addons" --argjson c "$collabs" --argjson f "$formation" \
+      '{app: $app, addons: $addons, collaborators: $c, dynos: $f}'
+    return
+  fi
+  local obj
+  obj=$(jq -n --argjson a "$info" --argjson addons "$addons" --argjson c "$collabs" --argjson f "$formation" '{
+    "Addons": ($addons | map(.plan.name) | sort),
+    "Auto Cert Mgmt": ($a.acm | tostring),
+    "Collaborators": ($c | map(.user.email) | map(select(. != $a.owner.email)) | sort),
+    "Dynos": ($f | map("\(.type): \(.quantity)") | join(", ")),
+    "Git URL": $a.git_url,
+    "Locked": (if $a.organization then ($a.locked | tostring) else null end),
+    "Owner": $a.owner.email,
+    "Region": $a.region.name,
+    "Repo Size": ($a.repo_size // 0 | "\(. / 1024 | floor) KB"),
+    "Slug Size": ($a.slug_size // 0 | "\(. / 1048576 * 100 | floor / 100) MB"),
+    "Space": $a.space.name,
+    "Stack": $a.stack.name,
+    "Team": $a.team.name,
+    "Web URL": $a.web_url
+  }')
+  if [[ -n $flag_shell ]]; then
+    jqr 'to_entries[] | select(.value != null and .value != []) | "\(.key | ascii_downcase | gsub(" "; "_"))=\(.value | if type == "array" then join(",") else . end)"' <<<"$obj"
+    return
+  fi
+  header "$(jq -r .name <<<"$info")"
+  jqr styled <<<"$obj"
+}
+
+cmd_apps_create() {
+  parse "app,a= region= stack,s= team,t= space= remote,r= no-remote json" "$@"
+  local name=${ARGS[0]:-$flag_app} path=/apps body result
+  body=$(json '{name: $n, region: $r, stack: $s, team: $t, space: $sp} | compact' \
+    --arg n "$name" --arg r "$flag_region" --arg s "$flag_stack" --arg t "$flag_team" --arg sp "$flag_space")
+  [[ -n $flag_team || -n $flag_space ]] && path=/teams/apps
+  action "Creating ${name:-app}"
+  result=$(api POST "$path" "$body")
+  done_ "done, $(appname "$(jq -r .name <<<"$result")")"
+  if [[ -n $flag_json ]]; then printf '%s\n' "$result"; return; fi
+  jqr '"\(.web_url) | \(.git_url)"' <<<"$result"
+  if [[ -z $flag_no_remote ]] && command -v git >/dev/null && git rev-parse --git-dir >/dev/null 2>&1; then
+    local remote=${flag_remote:-heroku}
+    if git config --get "remote.$remote.url" >/dev/null; then
+      warn "git remote $remote already exists, not changing it"
+    else
+      git remote add "$remote" "$(jq -r .git_url <<<"$result")"
+      printf 'Git remote %s added\n' "$remote"
+    fi
+  fi
+}
+
+cmd_apps_destroy() {
+  parse "app,a= remote,r= confirm,c=" "$@"
+  local a=${ARGS[0]:-$(app)} r
+  confirm "$a"
+  action "Destroying $(appname "$a") (including all add-ons)"
+  api DELETE "/apps/$a" >/dev/null
+  done_
+  if command -v git >/dev/null && git rev-parse --git-dir >/dev/null 2>&1; then
+    for r in $(git remote); do
+      [[ $(git_remote_app "$r") == "$a" ]] && git remote remove "$r"
+    done
+  fi
+  return 0
+}
+
+cmd_apps_rename() {
+  parse "app,a= remote,r=" "$@"
+  [[ ${#ARGS[@]} -eq 1 ]] || die "usage: heroku apps:rename NEWNAME --app APP"
+  local a new=${ARGS[0]} result r
+  a=$(app)
+  action "Renaming $(appname "$a") to $(appname "$new")"
+  result=$(api PATCH "/apps/$a" "$(json '{name: $n}' --arg n "$new")")
+  done_
+  jqr '"\(.web_url) | \(.git_url)"' <<<"$result"
+  if command -v git >/dev/null && git rev-parse --git-dir >/dev/null 2>&1; then
+    for r in $(git remote); do
+      if [[ $(git_remote_app "$r") == "$a" ]]; then
+        git remote set-url "$r" "$(jq -r .git_url <<<"$result")"
+        printf 'Git remote %s updated\n' "$r"
+      fi
+    done
+  fi
+  return 0
+}
+
+cmd_apps_open() {
+  parse "app,a= remote,r=" "$@"
+  local a url
+  a=$(app)
+  url=$(api GET "/apps/$a" | jq -r .web_url)
+  open_url "${url%/}/${ARGS[0]#/}"
+}
+
+# --- auth --------------------------------------------------------------------
+
+cmd_auth_login() {
+  parse "browser=" "$@"
+  local urls url auth access_token account
+  urls=$(request POST "$LOGIN_URL/auth" "$(json '{description: $d}' --arg d "Heroku CLI login from $(hostname)")")
+  url=$LOGIN_URL$(jq -r .browser_url <<<"$urls")
+  printf 'Opening browser to %s\n' "$url" >&2
+  if [[ -n $flag_browser ]] && command -v open >/dev/null; then open -a "$flag_browser" "$url"
+  else open_url "$url"; fi
+  action "heroku: Waiting for login"
+  auth=$(request GET "$LOGIN_URL$(jq -r .cli_url <<<"$urls")" '' \
+    -H "Authorization: Bearer $(jq -r .token <<<"$urls")")
+  [[ $(jq -r '.error // empty' <<<"$auth") == "" ]] || die "$(jq -r .error <<<"$auth")"
+  done_
+  access_token=$(jq -r .access_token <<<"$auth")
+  action "Logging in"
+  (umask 077; printf 'Authorization: Bearer %s\n' "$access_token" >"$TMP/auth")
+  account=$(api GET /account | jq -r .email)
+  save_auth "$account" "$access_token"
+  done_
+  printf 'Logged in as %s\n' "$account"
+}
+
+cmd_auth_logout() {
+  parse "" "$@"
+  action "Logging out"
+  # best effort: revoke the session server side, ignore failures
+  (api DELETE /oauth/sessions/~) >/dev/null 2>&1 || true
+  remove_auth
+  done_
+}
+
+cmd_auth_token() {
+  parse "" "$@"
+  require_token
+  printf '\n'
+}
+
+cmd_auth_whoami() {
+  parse "" "$@"
+  api GET /account | jq -r .email
+}
+
+# --- config ------------------------------------------------------------------
+
+cmd_config() {
+  parse "app,a= remote,r= json,j shell,s" "$@"
+  local a vars
+  a=$(app)
+  vars=$(api GET "/apps/$a/config-vars")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$vars"
+  elif [[ -n $flag_shell ]]; then jqr 'to_entries[] | "\(.key)=\(.value | shellquote)"' <<<"$vars"
+  else header "$a Config Vars"; jqr styled <<<"$vars"
+  fi
+}
+
+cmd_config_get() {
+  parse "app,a= remote,r= json,j shell,s" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku config:get KEY... --app APP"
+  local a vars keys
+  a=$(app)
+  vars=$(api GET "/apps/$a/config-vars")
+  keys=$(printf '%s\n' "${ARGS[@]}" | jq -R . | jq -sc .)
+  if [[ -n $flag_json ]]; then jq --argjson k "$keys" '[$k[] as $k | {key: $k, value: .[$k]}]' <<<"$vars"
+  elif [[ -n $flag_shell ]]; then jqr --argjson k "$keys" '$k[] as $k | "\($k)=\(.[$k] // "" | shellquote)"' <<<"$vars"
+  else jqr --argjson k "$keys" '$k[] as $k | .[$k] // ""' <<<"$vars"
+  fi
+}
+
+cmd_config_set() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku config:set KEY=VALUE... --app APP"
+  local a kv body='{}' result
+  a=$(app)
+  for kv in "${ARGS[@]}"; do
+    [[ $kv == ?*=* ]] || die "$kv is invalid, must be in the format KEY=VALUE"
+    body=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '.[$k] = $v' <<<"$body")
+  done
+  action "Setting $(jq -r 'keys_unsorted | join(", ")' <<<"$body") and restarting $(appname "$a")"
+  result=$(api PATCH "/apps/$a/config-vars" "$body")
+  done_ "done, v$(latest_release "$a")"
+  jqr --argjson set "$body" 'with_entries(select(.key | in($set))) | styled' <<<"$result"
+}
+
+cmd_config_unset() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku config:unset KEY... --app APP"
+  local a body
+  a=$(app)
+  body=$(printf '%s\n' "${ARGS[@]}" | jq -R . | jq -sc 'map({key: ., value: null}) | from_entries')
+  action "Unsetting ${ARGS[*]} and restarting $(appname "$a")"
+  api PATCH "/apps/$a/config-vars" "$body" >/dev/null
+  done_ "done, v$(latest_release "$a")"
+}
+
+# --- dynos -------------------------------------------------------------------
+
+cmd_ps() {
+  parse "app,a= remote,r= json" "$@"
+  local a dynos
+  a=$(app)
+  dynos=$(api_all "/apps/$a/dynos")
+  if [[ -n ${ARGS[0]-} ]]; then
+    dynos=$(jq --arg t "${ARGS[0]}" 'map(select(.type == $t))' <<<"$dynos")
+  fi
+  if [[ -n $flag_json ]]; then printf '%s\n' "$dynos"; return; fi
+  if [[ $(jq length <<<"$dynos") == 0 ]]; then printf 'No dynos on %s\n' "$(appname "$a")"; return; fi
+  jqr 'group_by(.type)[] | sort_by(.name | split(".")[1] | tonumber? // 0)
+    | "=== \(.[0].type) (\(.[0].size)): \(.[0].command) (\(length))",
+      (.[] | "\(.name): \(.state) \(.updated_at | date) (\(.updated_at | ago))"), ""' <<<"$dynos" | sed '$d'
+}
+
+cmd_ps_scale() {
+  parse "app,a= remote,r=" "$@"
+  local a arg updates='[]' formation
+  a=$(app)
+  if ((${#ARGS[@]} == 0)); then
+    api_all "/apps/$a/formation" | jqr 'map("\(.type)=\(.quantity):\(.size)") | join(" ")'
+    return
+  fi
+  for arg in "${ARGS[@]}"; do
+    [[ $arg =~ ^([a-zA-Z0-9_-]+)([=+-])([0-9]+)(:([a-zA-Z0-9-]+))?$ ]] ||
+      die "usage: heroku ps:scale web=2 worker+1 --app APP"
+    local qty=${BASH_REMATCH[3]}
+    [[ ${BASH_REMATCH[2]} == = ]] || qty=${BASH_REMATCH[2]}$qty
+    updates=$(jq -c --arg t "${BASH_REMATCH[1]}" --arg q "$qty" --arg s "${BASH_REMATCH[5]}" \
+      "$JQLIB"'. + [{type: $t, quantity: $q, size: $s} | compact]' <<<"$updates")
+  done
+  action "Scaling dynos"
+  formation=$(api PATCH "/apps/$a/formation" "$(jq -c '{updates: .}' <<<"$updates")")
+  done_ "done, now running $(jqr 'map("\(.type) at \(.quantity):\(.size)") | join(", ")' <<<"$formation")"
+}
+
+cmd_ps_restart() {
+  parse "app,a= remote,r= dyno-name,d= process-type,p=" "$@"
+  local a target=${ARGS[0]:-${flag_dyno_name:-$flag_process_type}}
+  a=$(app)
+  if [[ -z $target ]]; then
+    action "Restarting all dynos on $(appname "$a")"; api DELETE "/apps/$a/dynos" >/dev/null
+  elif [[ $target == *.* || -n $flag_dyno_name ]]; then
+    action "Restarting dyno $target on $(appname "$a")"; api DELETE "/apps/$a/dynos/$target" >/dev/null
+  else
+    action "Restarting $target dynos on $(appname "$a")"; api DELETE "/apps/$a/formation/$target/dynos" >/dev/null
+  fi
+  done_
+}
+
+cmd_ps_stop() {
+  parse "app,a= remote,r= dyno-name,d= process-type,p=" "$@"
+  local a target=${ARGS[0]:-${flag_dyno_name:-$flag_process_type}}
+  [[ -n $target ]] || die "usage: heroku ps:stop DYNO --app APP"
+  a=$(app)
+  if [[ $target == *.* || -n $flag_dyno_name ]]; then
+    action "Stopping dyno $target on $(appname "$a")"
+    api POST "/apps/$a/dynos/$target/actions/stop" >/dev/null
+  else
+    action "Stopping $target dynos on $(appname "$a")"
+    api POST "/apps/$a/formation/$target/actions/stop" >/dev/null
+  fi
+  done_
+}
+
+cmd_ps_type() {
+  parse "app,a= remote,r= json" "$@"
+  local a formation arg updates='[]'
+  a=$(app)
+  formation=$(api_all "/apps/$a/formation")
+  for arg in "${ARGS[@]+"${ARGS[@]}"}"; do
+    if [[ $arg == *=* ]]; then
+      updates=$(jq -c --arg t "${arg%%=*}" --arg s "${arg#*=}" '. + [{type: $t, size: $s}]' <<<"$updates")
+    else
+      updates=$(jq -c --arg s "$arg" 'map({type, size: $s})' <<<"$formation")
+    fi
+  done
+  if [[ $updates != '[]' ]]; then
+    action "Scaling dynos on $(appname "$a")"
+    formation=$(api PATCH "/apps/$a/formation" "$(jq -c '{updates: .}' <<<"$updates")")
+    done_
+  fi
+  if [[ -n $flag_json ]]; then printf '%s\n' "$formation"; return; fi
+  jqr 'map([.type, .size, .quantity, .command]) | table(["Type", "Size", "Qty", "Command"])' <<<"$formation"
+}
+
+cmd_logs() {
+  parse "app,a= remote,r= num,n= dyno-name,d= process-type,p= source,s= tail,t" "$@"
+  local a body url
+  a=$(app)
+  body=$(json '{lines: ($n | tonumber? // null), dyno: $d, source: $s, tail: ($t == "true")} | compact' \
+    --arg n "$flag_num" --arg d "${flag_dyno_name:-$flag_process_type}" --arg s "$flag_source" --arg t "$flag_tail")
+  url=$(api POST "/apps/$a/log-sessions" "$body" | jq -r .logplex_url)
+  curl -sSN -H "User-Agent: heroku-sh/$VERSION" "$url"
+}
+
+# run_command APP ARGS...: join args like the Node CLI, prefixing "launcher" on CNB apps
+run_command() {
+  local a=$1 arg cmd=''
+  shift
+  if (($# == 1)); then cmd=$1
+  else
+    for arg; do
+      [[ $arg == *[\ \"]* ]] && arg="\"${arg//\"/\\\"}\""
+      cmd+=" $arg"
+    done
+    cmd=${cmd# }
+  fi
+  if [[ -z ${flag_no_launcher-} ]] &&
+    [[ $(ACCEPT='application/vnd.heroku+json; version=3.sdk' api GET "/apps/$a" | jq -r .stack.name) == cnb ]]; then
+    cmd="launcher $cmd"
+  fi
+  printf '%s' "$cmd"
+}
+
+# dyno_body COMMAND ATTACH [JQ EXTRA]: request body for POST /apps/:app/dynos
+dyno_body() {
+  json '{
+      command: $c, attach: ($attach == "true"), size: $s, type: (if $t == "" then "run" else $t end),
+      env: ($e | split(";") | map(capture("^\\s*(?<key>[\\w.-]+)\\s*=\\s*(?<value>.*?)\\s*$")?) | from_entries)
+    } | compact' --arg c "$1" --arg attach "$2" --arg s "$flag_size" --arg t "$flag_type" --arg e "$flag_env"
+}
+
+cmd_run() {
+  parse "+app,a= remote,r= size,s= type= env,e= no-tty no-launcher" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku run COMMAND --app APP"
+  local a cmd body dyno attach host secret feeder saved tty=false
+  a=$(app)
+  cmd=$(run_command "$a" "${ARGS[@]}")
+  [[ -t 0 && -t 1 && -z $flag_no_tty ]] && tty=true
+  body=$(dyno_body "$cmd" true | jq -c --argjson tty "$tty" --arg term "${TERM:-xterm}" \
+    --arg cols "$(tput cols 2>/dev/null || echo 80)" --arg lines "$(tput lines 2>/dev/null || echo 24)" \
+    '.force_no_tty = ($tty | not) | .env += {TERM: $term} + (if $tty then {COLUMNS: $cols, LINES: $lines} else {} end)')
+  action "Running $cmd on $(appname "$a")"
+  dyno=$(api POST "/apps/$a/dynos" "$body")
+  done_ "up, $(jq -r .name <<<"$dyno")"
+  attach=$(jq -r .attach_url <<<"$dyno")
+  attach=${attach#*://}
+  host=${attach%%/*}
+  secret=${attach#*/}
+
+  # Rendezvous: send the secret, then stream stdin; drop the server's first line.
+  mkfifo "$TMP/stdin"
+  exec 3<&0
+  { printf '%s\r\n' "$secret"; exec cat <&3; } >"$TMP/stdin" &
+  feeder=$!
+  if $tty; then
+    saved=$(stty -g)
+    stty raw -echo
+    trap 'stty "$saved"; kill "$feeder" 2>/dev/null; cleanup' EXIT
+  fi
+  openssl s_client -quiet -connect "$host" -servername "${host%%:*}" <"$TMP/stdin" 2>/dev/null |
+    { IFS= read -r _ || true; cat; }
+  kill "$feeder" 2>/dev/null || true
+}
+
+cmd_run_detached() {
+  parse "+app,a= remote,r= size,s= type= env,e= tail,t no-launcher" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku run:detached COMMAND --app APP"
+  local a cmd dyno name
+  a=$(app)
+  cmd=$(run_command "$a" "${ARGS[@]}")
+  action "Running $cmd on $(appname "$a")"
+  dyno=$(api POST "/apps/$a/dynos" "$(dyno_body "$cmd" false)")
+  name=$(jq -r .name <<<"$dyno")
+  done_ "done, $name ($(jq -r .size <<<"$dyno"))"
+  if [[ -n $flag_tail ]]; then
+    cmd_logs --app "$a" --dyno-name "$name" --tail
+  else
+    printf 'Run heroku logs --app %s --dyno-name %s to view the output.\n' "$a" "$name"
+  fi
+}
+
+# --- releases ----------------------------------------------------------------
+
+cmd_releases() {
+  parse "app,a= remote,r= num,n= json" "$@"
+  local a releases
+  a=$(app)
+  releases=$(api GET "/apps/$a/releases" '' -H "Range: version ..; max=${flag_num:-15}, order=desc")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$releases"; return; fi
+  header "$a Releases - Current: v$(jq -r 'map(select(.current)) | .[0].version // "?"' <<<"$releases")"
+  jqr 'map(["v\(.version)", .description, .user.email, (.created_at | date)]) | table(null)' <<<"$releases"
+}
+
+cmd_releases_info() {
+  parse "app,a= remote,r= json shell,s" "$@"
+  local a v release vars
+  a=$(app)
+  v=${ARGS[0]:-$(latest_release "$a")}
+  release=$(api GET "/apps/$a/releases/${v#v}")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$release"; return; fi
+  vars=$(api GET "/apps/$a/releases/$(jq -r .id <<<"$release")/config-vars")
+  header "Release v$(jq -r .version <<<"$release")"
+  jqr '{"Add-ons": .addon_plan_names, "Change": .description, "By": .user.email,
+    "When": (.created_at | date), "Status": .status} | styled' <<<"$release"
+  printf '\n'
+  header "v$(jq -r .version <<<"$release") Config vars"
+  if [[ -n $flag_shell ]]; then jqr 'to_entries[] | "\(.key)=\(.value | shellquote)"' <<<"$vars"
+  else jqr styled <<<"$vars"; fi
+}
+
+cmd_releases_rollback() {
+  parse "app,a= remote,r=" "$@"
+  local a v release result
+  a=$(app)
+  if [[ -n ${ARGS[0]-} ]]; then v=${ARGS[0]#v}; else v=$(($(latest_release "$a") - 1)); fi
+  release=$(api GET "/apps/$a/releases/$v")
+  action "Rolling back $(appname "$a") to v$v"
+  result=$(api POST "/apps/$a/releases" "$(jq -c '{release: .id}' <<<"$release")")
+  done_ "done, v$(jq -r .version <<<"$result")"
+  warn "rollback affects code and config vars; it doesn't add or remove add-ons"
+}
+
+# --- add-ons -----------------------------------------------------------------
+
+cmd_addons() {
+  parse "app,a= remote,r= all,A json" "$@"
+  local a addons
+  [[ -n $flag_all ]] || a=$(app optional)
+  if [[ -n ${a-} ]]; then addons=$(api_all "/apps/$a/addons"); else addons=$(api_all /addons); fi
+  if [[ -n $flag_json ]]; then printf '%s\n' "$addons"; return; fi
+  if [[ $(jq length <<<"$addons") == 0 ]]; then printf 'No add-ons.\n'; return; fi
+  if [[ -n ${a-} ]]; then
+    jqr 'sort_by(.name) | map([.name, .plan.name, .state]) | table(["Add-on", "Plan", "State"])' <<<"$addons"
+  else
+    jqr 'sort_by(.app.name, .name) | map([.app.name, .name, .plan.name, .state]) | table(["Owning app", "Add-on", "Plan", "State"])' <<<"$addons"
+  fi
+}
+
+addon_path() { # ADDON -> API path, scoped to the app when one is known
+  local a
+  a=$(app optional)
+  if [[ -n $a ]]; then printf '/apps/%s/addons/%s' "$a" "$1"; else printf '/addons/%s' "$1"; fi
+}
+
+cmd_addons_info() {
+  parse "app,a= remote,r= json" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku addons:info ADDON"
+  local addon attachments
+  addon=$(api GET "$(addon_path "${ARGS[0]}")")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$addon"; return; fi
+  attachments=$(api_all "/addons/$(jq -r .id <<<"$addon")/addon-attachments")
+  header "$(jq -r .name <<<"$addon")"
+  jqr --argjson att "$attachments" '{"Plan": .plan.name,
+    "Attachments": ($att | map("\(.app.name)::\(.name)") | sort),
+    "Owning app": .app.name, "Installed at": (.created_at | date), "State": .state} | styled' <<<"$addon"
+}
+
+cmd_addons_create() {
+  parse "app,a= remote,r= name= as= wait json" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku addons:create SERVICE:PLAN --app APP [-- --key value]"
+  local a plan=${ARGS[0]} config='{}' arg addon
+  a=$(app)
+  set -- "${ARGS[@]:1}"
+  while (($#)); do # provider config: --key value, --key=value or --flag
+    arg=${1#--}
+    if [[ $arg == *=* ]]; then config=$(jq -c --arg k "${arg%%=*}" --arg v "${arg#*=}" '.[$k] = $v' <<<"$config")
+    elif [[ ${2-} != "" && ${2-} != --* ]]; then config=$(jq -c --arg k "$arg" --arg v "$2" '.[$k] = $v' <<<"$config"); shift
+    else config=$(jq -c --arg k "$arg" '.[$k] = "true"' <<<"$config"); fi
+    shift
+  done
+  action "Creating $plan on $(appname "$a")"
+  addon=$(api POST "/apps/$a/addons" "$(json '{plan: $p, name: $n, attachment: ({name: $as} | compact), config: $c} | compact' \
+    --arg p "$plan" --arg n "$flag_name" --arg as "$flag_as" --argjson c "$config")")
+  local name
+  name=$(jq -r .name <<<"$addon")
+  while [[ -n $flag_wait && $(jq -r .state <<<"$addon") == provisioning ]]; do
+    sleep 5
+    addon=$(api GET "/addons/$name")
+  done
+  done_
+  if [[ -n $flag_json ]]; then printf '%s\n' "$addon"; return; fi
+  [[ $(jq -r .state <<<"$addon") == provisioning ]] &&
+    printf '%s is being created in the background. The app will restart when complete...\n' "$name"
+  jqr '"Created \(.name) as \(.config_vars | join(", "))"' <<<"$addon"
+  printf 'Use heroku addons:docs %s to view documentation\n' "$(jq -r .addon_service.name <<<"$addon")"
+}
+
+cmd_addons_destroy() {
+  parse "app,a= remote,r= confirm,c= force,f wait" "$@"
+  ((${#ARGS[@]})) || die "usage: heroku addons:destroy ADDON... --app APP"
+  local name addon owner
+  for name in "${ARGS[@]}"; do
+    addon=$(api GET "$(addon_path "$name")")
+    owner=$(jq -r .app.name <<<"$addon")
+    confirm "$owner"
+    action "Destroying $(jq -r .name <<<"$addon") on $(appname "$owner")"
+    api DELETE "/apps/$owner/addons/$(jq -r .id <<<"$addon")" "$(json '{force: ($f == "true")}' --arg f "$flag_force")" >/dev/null
+    done_
+  done
+}
+
+cmd_addons_open() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku addons:open ADDON"
+  open_url "$(api GET "$(addon_path "${ARGS[0]}")" | jq -r .web_url)"
+}
+
+# --- domains -----------------------------------------------------------------
+
+cmd_domains() {
+  parse "app,a= remote,r= json" "$@"
+  local a domains
+  a=$(app)
+  domains=$(api_all "/apps/$a/domains")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$domains"; return; fi
+  header "$a Heroku Domain"
+  jqr 'map(select(.kind == "heroku")) | .[].hostname' <<<"$domains"
+  if jq -e 'any(.kind == "custom")' <<<"$domains" >/dev/null; then
+    printf '\n'; header "$a Custom Domains"
+    jqr 'map(select(.kind == "custom") | [.hostname, .cname, .sni_endpoint.name])
+      | table(["Domain Name", "DNS Target", "SNI Endpoint"])' <<<"$domains"
+  fi
+}
+
+cmd_domains_add() {
+  parse "app,a= remote,r= cert,c= json" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku domains:add HOSTNAME --app APP"
+  local a domain
+  a=$(app)
+  action "Adding ${ARGS[0]} to $(appname "$a")"
+  domain=$(api POST "/apps/$a/domains" "$(json '{hostname: $h, sni_endpoint: (if $c == "" then null else $c end)}' \
+    --arg h "${ARGS[0]}" --arg c "$flag_cert")")
+  done_
+  if [[ -n $flag_json ]]; then printf '%s\n' "$domain"; return; fi
+  jqr '"Configure your app'"'"'s DNS provider to point to the DNS Target \(.cname)"' <<<"$domain"
+}
+
+cmd_domains_remove() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku domains:remove HOSTNAME --app APP"
+  local a
+  a=$(app)
+  action "Removing ${ARGS[0]} from $(appname "$a")"
+  api DELETE "/apps/$a/domains/${ARGS[0]}" >/dev/null
+  done_
+}
+
+# --- maintenance -------------------------------------------------------------
+
+cmd_maintenance() {
+  parse "app,a= remote,r=" "$@"
+  api GET "/apps/$(app)" | jq -r 'if .maintenance then "on" else "off" end'
+}
+
+set_maintenance() { # true|false
+  local a
+  a=$(app)
+  action "$([[ $1 == true ]] && echo Enabling || echo Disabling) maintenance mode for $(appname "$a")"
+  api PATCH "/apps/$a" "{\"maintenance\":$1}" >/dev/null
+  done_
+}
+
+cmd_maintenance_on() { parse "app,a= remote,r=" "$@"; set_maintenance true; }
+cmd_maintenance_off() { parse "app,a= remote,r=" "$@"; set_maintenance false; }
+
+# --- access ------------------------------------------------------------------
+
+cmd_access() {
+  parse "app,a= remote,r= json" "$@"
+  local a collabs
+  a=$(app)
+  collabs=$(api_all "/apps/$a/collaborators")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$collabs"; return; fi
+  jqr 'sort_by(.user.email) | map([.user.email, (.role // "collaborator")]) | table(null)' <<<"$collabs"
+}
+
+cmd_access_add() {
+  parse "app,a= remote,r= permissions,p=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku access:add EMAIL --app APP"
+  local a
+  a=$(app)
+  action "Adding ${ARGS[0]} access to $(appname "$a")"
+  if [[ -n $flag_permissions ]]; then
+    api POST "/teams/apps/$a/collaborators" "$(json '{user: $u, permissions: ($p | split(","))}' \
+      --arg u "${ARGS[0]}" --arg p "$flag_permissions")" >/dev/null
+  else
+    api POST "/apps/$a/collaborators" "$(json '{user: $u}' --arg u "${ARGS[0]}")" >/dev/null
+  fi
+  done_
+}
+
+cmd_access_remove() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku access:remove EMAIL --app APP"
+  local a
+  a=$(app)
+  action "Removing ${ARGS[0]} access from $(appname "$a")"
+  api DELETE "/apps/$a/collaborators/$(uri "${ARGS[0]}")" >/dev/null
+  done_
+}
+
+# --- drains ------------------------------------------------------------------
+
+cmd_drains() {
+  parse "app,a= remote,r= json" "$@"
+  local a drains
+  a=$(app)
+  drains=$(api_all "/apps/$a/log-drains")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$drains"; return; fi
+  if [[ $(jq length <<<"$drains") == 0 ]]; then printf 'No drains on %s\n' "$(appname "$a")"; return; fi
+  jqr '.[] | "\(.url) (\(.token))"' <<<"$drains"
+}
+
+cmd_drains_add() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku drains:add URL --app APP"
+  local a
+  a=$(app)
+  api POST "/apps/$a/log-drains" "$(json '{url: $u}' --arg u "${ARGS[0]}")" | jqr '"Successfully added drain \(.url)"'
+}
+
+cmd_drains_remove() {
+  parse "app,a= remote,r=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku drains:remove URL_OR_TOKEN --app APP"
+  local a
+  a=$(app)
+  api DELETE "/apps/$a/log-drains/$(uri "${ARGS[0]}")" | jqr '"Successfully removed drain \(.url)"'
+}
+
+# --- buildpacks --------------------------------------------------------------
+
+buildpacks_get() { api_all "/apps/$1/buildpack-installations" | jq -c 'sort_by(.ordinal) | map(.buildpack.name // .buildpack.url)'; }
+
+buildpacks_put() { # APP JSON_ARRAY VERB
+  local list
+  list=$(api PUT "/apps/$1/buildpack-installations" "$(jq -c '{updates: map({buildpack: .})}' <<<"$2")" |
+    jq -c 'sort_by(.ordinal) | map(.buildpack.name // .buildpack.url)')
+  case $(jq length <<<"$list") in
+    0) printf 'Buildpacks %s. %s has no buildpacks set.\n' "$3" "$(appname "$1")" ;;
+    1) printf 'Buildpack %s. Next release on %s will use %s.\n' "$3" "$(appname "$1")" "$(jq -r '.[0]' <<<"$list")" ;;
+    *) printf 'Buildpack %s. Next release on %s will use:\n' "$3" "$(appname "$1")"
+       jqr 'to_entries[] | "  \(.key + 1). \(.value)"' <<<"$list" ;;
+  esac
+  printf 'Run git push heroku main to create a new release using these buildpacks.\n'
+}
+
+cmd_buildpacks() {
+  parse "app,a= remote,r= json" "$@"
+  local a list
+  a=$(app)
+  list=$(buildpacks_get "$a")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$list"; return; fi
+  if [[ $list == '[]' ]]; then printf '%s has no buildpacks set\n' "$(appname "$a")"; return; fi
+  header "$a Buildpack URL$( [[ $(jq length <<<"$list") -gt 1 ]] && echo s)"
+  if [[ $(jq length <<<"$list") == 1 ]]; then jq -r '.[0]' <<<"$list"
+  else jqr 'to_entries[] | "\(.key + 1). \(.value)"' <<<"$list"; fi
+}
+
+cmd_buildpacks_add() {
+  parse "app,a= remote,r= index,i=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku buildpacks:add BUILDPACK --app APP"
+  local a list
+  a=$(app)
+  list=$(buildpacks_get "$a")
+  jq -e --arg b "${ARGS[0]}" 'index($b)' <<<"$list" >/dev/null && die "${ARGS[0]} is already set on $a"
+  list=$(jq -c --arg b "${ARGS[0]}" --arg i "$flag_index" \
+    '(if $i == "" then length else ($i | tonumber) - 1 end) as $i | .[:$i] + [$b] + .[$i:]' <<<"$list")
+  buildpacks_put "$a" "$list" added
+}
+
+cmd_buildpacks_set() {
+  parse "app,a= remote,r= index,i=" "$@"
+  ((${#ARGS[@]} == 1)) || die "usage: heroku buildpacks:set BUILDPACK --app APP"
+  local a list
+  a=$(app)
+  list=$(buildpacks_get "$a" | jq -c --arg b "${ARGS[0]}" --arg i "${flag_index:-1}" '.[($i | tonumber) - 1] = $b')
+  buildpacks_put "$a" "$list" set
+}
+
+cmd_buildpacks_remove() {
+  parse "app,a= remote,r= index,i=" "$@"
+  local a list
+  a=$(app)
+  [[ -n ${ARGS[0]-} || -n $flag_index ]] || die "usage: heroku buildpacks:remove BUILDPACK|--index N --app APP"
+  list=$(buildpacks_get "$a")
+  if [[ -n $flag_index ]]; then
+    list=$(jq -c --argjson i "$flag_index" 'del(.[$i - 1])' <<<"$list")
+  else
+    jq -e --arg b "${ARGS[0]}" 'index($b)' <<<"$list" >/dev/null || die "buildpack not found: ${ARGS[0]}"
+    list=$(jq -c --arg b "${ARGS[0]}" 'map(select(. != $b))' <<<"$list")
+  fi
+  buildpacks_put "$a" "$list" removed
+}
+
+cmd_buildpacks_clear() {
+  parse "app,a= remote,r=" "$@"
+  buildpacks_put "$(app)" '[]' cleared
+}
+
+# --- features ----------------------------------------------------------------
+
+cmd_features() {
+  parse "app,a= remote,r= json" "$@"
+  local a features
+  a=$(app)
+  features=$(api_all "/apps/$a/features")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$features"; return; fi
+  header "App Features $(appname "$a")"
+  jqr 'map(select(.state == "general")) | sort_by(.name)
+    | map([if .enabled then "[+]" else "[ ]" end, .name, .description]) | table(null)' <<<"$features"
+}
+
+set_feature() { # true|false
+  ((${#ARGS[@]} == 1)) || die "usage: heroku features:enable|disable FEATURE --app APP"
+  local a
+  a=$(app)
+  action "$([[ $1 == true ]] && echo Enabling || echo Disabling) ${ARGS[0]} for $(appname "$a")"
+  api PATCH "/apps/$a/features/${ARGS[0]}" "{\"enabled\":$1}" >/dev/null
+  done_
+}
+
+cmd_features_enable() { parse "app,a= remote,r=" "$@"; set_feature true; }
+cmd_features_disable() { parse "app,a= remote,r=" "$@"; set_feature false; }
+
+# --- misc --------------------------------------------------------------------
+
+cmd_regions() {
+  parse "json common private" "$@"
+  local regions
+  regions=$(api GET /regions)
+  [[ -n $flag_common ]] && regions=$(jq 'map(select(.private_capable | not))' <<<"$regions")
+  [[ -n $flag_private ]] && regions=$(jq 'map(select(.private_capable))' <<<"$regions")
+  if [[ -n $flag_json ]]; then printf '%s\n' "$regions"; return; fi
+  jqr 'sort_by(.private_capable, .name)
+    | map([.name, .description, (if .private_capable then "Private Spaces" else "Common Runtime" end)])
+    | table(["ID", "Location", "Runtime"])' <<<"$regions"
+}
+
+cmd_git_remote() {
+  parse "app,a= remote,r=" "$@"
+  [[ -n $flag_app ]] || die "missing required flag --app, e.g. --app example-app"
+  local url remote=${flag_remote:-heroku}
+  url=$(api GET "/apps/$flag_app" | jq -r .git_url)
+  if git config --get "remote.$remote.url" >/dev/null; then git remote set-url "$remote" "$url"
+  else git remote add "$remote" "$url"; fi
+  printf 'set git remote %s to %s\n' "$remote" "$url"
+}
+
+cmd_git_credentials() {
+  parse "" "$@"
+  case ${ARGS[0]-} in
+    store | erase) ;;
+    get)
+      local line protocol='' host='' t
+      while IFS= read -r line && [[ -n $line ]]; do
+        case $line in protocol=*) protocol=${line#*=} ;; host=*) host=${line#*=} ;; esac
+      done
+      [[ $protocol == https && $host == "$GIT_HOST" ]] || return 0
+      t=$(require_token)
+      printf 'protocol=https\nhost=%s\nusername=heroku\npassword=%s\n' "$GIT_HOST" "$t"
+      ;;
+    *) die "unknown command: ${ARGS[0]-}" ;;
+  esac
+}
+
+cmd_version() { printf 'heroku-sh/%s %s-%s bash-%s\n' "$VERSION" "$(uname -s | tr '[:upper:]' '[:lower:]')" "$(uname -m)" "${BASH_VERSION%%(*}"; }
+
+# --- help & dispatch ---------------------------------------------------------
+
+# name|usage|description
+COMMANDS='
+access|[--app APP] [--json]|list who has access to an app
+access:add|EMAIL [--app APP] [--permissions view,deploy,operate,manage]|add new users to an app
+access:remove|EMAIL [--app APP]|remove users from an app
+addons|[--app APP] [--all] [--json]|list add-ons for an app, or all add-ons
+addons:create|SERVICE:PLAN [--app APP] [--name NAME] [--as ATTACHMENT] [--wait] [-- --key value]|create a new add-on resource
+addons:destroy|ADDON... [--app APP] [--confirm APP] [--force]|permanently destroy an add-on resource
+addons:info|ADDON [--app APP] [--json]|show detailed add-on resource information
+addons:open|ADDON [--app APP]|open an add-on dashboard in the browser
+apps|[--all] [--team TEAM] [--space SPACE] [--json]|list your apps
+apps:create|[NAME] [--region REGION] [--stack STACK] [--team TEAM] [--remote REMOTE] [--no-remote] [--json]|create a new app
+apps:destroy|[--app APP] [--confirm APP]|permanently destroy an app
+apps:info|[--app APP] [--json] [--shell]|show detailed app information
+apps:open|[PATH] [--app APP]|open the app in a web browser
+apps:rename|NEWNAME [--app APP]|rename an app
+auth:login|[--browser BROWSER]|log in with your Heroku credentials
+auth:logout||clear local authentication credentials
+auth:token||display your API token
+auth:whoami||display the current logged in user
+buildpacks|[--app APP] [--json]|list the buildpacks on an app
+buildpacks:add|BUILDPACK [--app APP] [--index N]|add a buildpack to an app
+buildpacks:clear|[--app APP]|clear all buildpacks set on the app
+buildpacks:remove|[BUILDPACK] [--app APP] [--index N]|remove a buildpack set on the app
+buildpacks:set|BUILDPACK [--app APP] [--index N]|set a buildpack, replacing the one at --index (default 1)
+config|[--app APP] [--json] [--shell]|display the config vars for an app
+config:get|KEY... [--app APP] [--json] [--shell]|display a single config value for an app
+config:set|KEY=VALUE... [--app APP]|set one or more config vars
+config:unset|KEY... [--app APP]|unset one or more config vars
+domains|[--app APP] [--json]|list domains for an app
+domains:add|HOSTNAME [--app APP] [--cert SNI_ENDPOINT] [--json]|add a domain to an app
+domains:remove|HOSTNAME [--app APP]|remove a domain from an app
+drains|[--app APP] [--json]|list all log drains
+drains:add|URL [--app APP]|add a log drain to an app
+drains:remove|URL_OR_TOKEN [--app APP]|remove a log drain from an app
+features|[--app APP] [--json]|list available app features
+features:disable|FEATURE [--app APP]|disable an app feature
+features:enable|FEATURE [--app APP]|enable an app feature
+git:credentials|get|git credential helper for git.heroku.com
+git:remote|--app APP [--remote REMOTE]|add or update a git remote for the app
+help|[COMMAND]|display help for heroku
+logs|[--app APP] [--num N] [--dyno-name DYNO] [--process-type TYPE] [--source SOURCE] [--tail]|display recent log output
+maintenance|[--app APP]|display the current maintenance status of an app
+maintenance:off|[--app APP]|take the app out of maintenance mode
+maintenance:on|[--app APP]|put the app into maintenance mode
+ps|[TYPE] [--app APP] [--json]|list dynos for an app
+ps:restart|[DYNO|TYPE] [--app APP] [--dyno-name DYNO] [--process-type TYPE]|restart an app dyno or process type
+ps:scale|[TYPE=QTY[:SIZE]...] [--app APP]|scale dyno quantity up or down
+ps:stop|DYNO|TYPE [--app APP]|stop an app dyno or process type
+ps:type|[TYPE=SIZE...|SIZE] [--app APP] [--json]|manage dyno sizes
+regions|[--common] [--private] [--json]|list available regions for deployment
+releases|[--app APP] [--num N] [--json]|display the releases for an app
+releases:info|[RELEASE] [--app APP] [--json] [--shell]|view detailed information for a release
+releases:rollback|[RELEASE] [--app APP]|roll back to a previous release
+run|COMMAND... [--app APP] [--size SIZE] [--type TYPE] [--env "K=V;K2=V2"] [--no-tty] [--no-launcher]|run a one-off process inside a dyno
+run:detached|COMMAND... [--app APP] [--size SIZE] [--type TYPE] [--env "K=V;K2=V2"] [--tail] [--no-launcher]|run a detached dyno, where output is sent to your logs
+version||show heroku version
+'
+
+# alias|command
+ALIASES='
+add-ons|addons
+apps:list|apps
+create|apps:create
+destroy|apps:destroy
+info|apps:info
+open|apps:open
+rename|apps:rename
+login|auth:login
+logout|auth:logout
+token|auth:token
+whoami|auth:whoami
+config:add|config:set
+config:remove|config:unset
+dyno:restart|ps:restart
+dyno:scale|ps:scale
+dyno:stop|ps:stop
+dyno:type|ps:type
+restart|ps:restart
+scale|ps:scale
+stop|ps:stop
+resize|ps:type
+domains:list|domains
+access:list|access
+rollback|releases:rollback
+--version|version
+-v|version
+'
+
+help() {
+  local line
+  if [[ -n ${1-} && $1 != help ]]; then
+    line=$(grep -m1 "^$(resolve "$1")|" <<<"$COMMANDS") || die "$1 is not a heroku command"
+    IFS='|' read -r name usage desc <<<"$line"
+    printf '%s\n\nUSAGE\n  $ heroku %s %s\n' "$desc" "$name" "$usage"
+    return
+  fi
+  printf 'CLI to interact with Heroku\n\nVERSION\n  %s\n\nUSAGE\n  $ heroku [COMMAND]\n\nCOMMANDS\n' "$(cmd_version)"
+  grep . <<<"$COMMANDS" | awk -F'|' '{ printf "  %-20s %s\n", $1, $3 }'
+}
+
+resolve() {
+  local line
+  line=$(grep -m1 "^$1|" <<<"$ALIASES") && { printf '%s' "${line#*|}"; return; }
+  printf '%s' "${1%:index}"
+}
+
+main() {
+  command -v jq >/dev/null || die "jq not found, macOS 15 or later ships it at /usr/bin/jq"
+  CMD=$(resolve "${1:-help}")
+  (($#)) && shift
+  case $CMD in
+    help | --help | -h) help "${1-}"; return ;;
+  esac
+  grep -q "^$CMD|" <<<"$COMMANDS" || die "$CMD is not a heroku command, see: heroku help"
+  local fn=cmd_${CMD//:/_}
+  "${fn//-/_}" "$@"
+}
+
+main "$@"

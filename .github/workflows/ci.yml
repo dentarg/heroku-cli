@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck heroku test/test.sh
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test with only system tools on PATH
+        if: runner.os == 'macOS'
+        run: env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin test/test.sh
+      - name: Test
+        if: runner.os == 'Linux'
+        run: test/test.sh
