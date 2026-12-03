@@ -7,6 +7,13 @@ A single-file Heroku CLI with no dependencies on macOS. It only uses what macOS
 ## Install
 
 ```bash
+brew install dentarg/tap/heroku-sh
+```
+
+It installs `heroku`, so uninstall `dentarg/tap/heroku` or `heroku/brew/heroku`
+first. Without Homebrew, copy the script onto your `PATH`:
+
+```bash
 curl -fsSL -o /usr/local/bin/heroku https://raw.githubusercontent.com/dentarg/heroku-cli/shell-port/heroku
 ```
 
